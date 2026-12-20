@@ -19,7 +19,7 @@ returns table (price bigint, svc bigint, commission bigint, ins bigint, cust_tot
   select price, svc, com, ins, price + svc, price - com - ins, com + ins + svc from x $$;
 
 -- ---------- ledger primitives ----------
-create function fn_bal(a uuid) returns bigint language sql stable as $$ select coalesce(sum(amount), 0)::bigint from ledger_entries where account_id = a $$;
+create function fn_bal(a uuid) returns bigint language sql volatile as $$ select coalesce(sum(amount), 0)::bigint from ledger_entries where account_id = a $$;
 
 create function fn_acct(k text, o uuid default null, j uuid default null) returns uuid language plpgsql as $$
 declare a uuid;
@@ -63,10 +63,16 @@ begin
 end $$;
 
 -- ---------- called by Edge Functions (service role only) ----------
-create function fn_credit_wallet(p_user uuid, p_amount bigint, p_ref text) returns boolean language plpgsql security definer set search_path = public as $$
+create function fn_credit_wallet(p_user uuid, p_amount bigint, p_ref text) returns boolean language plpgsql security definer set search_path = public, pg_temp as $$
+declare prior topups;
 begin
+  if p_user is null or p_amount is null or p_amount <= 0 or nullif(trim(p_ref), '') is null then raise exception 'bad_input'; end if;
   insert into topups(user_id, reference, amount) values (p_user, p_ref, p_amount) on conflict (reference) do nothing;
-  if not found then return false; end if;               -- already processed: Paystack retried the webhook
+  if not found then
+    select * into prior from topups where reference = p_ref;
+    if prior.user_id is distinct from p_user or prior.amount is distinct from p_amount then raise exception 'conflicting_topup_reference'; end if;
+    return false;                                        -- identical provider event retried
+  end if;
   perform fn_move(fn_acct('external'), fn_acct('wallet', p_user), p_amount, 'topup', null, p_ref);
   return true;
 end $$;
@@ -74,7 +80,7 @@ end $$;
 create function fn_name_key(x text) returns text language sql immutable as
 $$ select string_agg(t, ' ' order by t) from unnest(string_to_array(lower(trim(regexp_replace(x, '[^A-Za-z ]', '', 'g'))), ' ')) t where t <> '' $$;
 
-create function fn_add_bank_account(p_user uuid, p_bank text, p_last4 text, p_name text, p_recipient text) returns uuid language plpgsql security definer set search_path = public as $$
+create function fn_add_bank_account(p_user uuid, p_bank text, p_last4 text, p_name text, p_recipient text) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
 declare new_id uuid;
 begin
   insert into bank_accounts(user_id, bank_name, account_last4, account_name, name_match, paystack_recipient_code)
@@ -82,26 +88,29 @@ begin
   return new_id;
 end $$;
 
-create function fn_withdrawal_paid(p_id uuid, p_ref text) returns void language plpgsql security definer set search_path = public as $$
+create function fn_withdrawal_paid(p_id uuid, p_ref text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare w withdrawals;
 begin
+  if nullif(trim(p_ref), '') is null then raise exception 'bad_reference'; end if;
   select * into w from withdrawals where id = p_id for update;
-  if w.status <> 'approved' then raise exception 'bad_state'; end if;
+  if w.status = 'paid' and w.transfer_ref = p_ref then return; end if;
+  if w.id is null or w.status <> 'approved' then raise exception 'bad_state'; end if;
   perform fn_move(fn_acct('withdrawal_hold', w.user_id), fn_acct('external'), w.amount, 'payout', null, p_ref);
   update withdrawals set status = 'paid', transfer_ref = p_ref where id = p_id;
 end $$;
 
-create function fn_withdrawal_failed(p_id uuid) returns void language plpgsql security definer set search_path = public as $$
+create function fn_withdrawal_failed(p_id uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare w withdrawals;
 begin
   select * into w from withdrawals where id = p_id for update;
-  if w.status <> 'approved' then raise exception 'bad_state'; end if;
+  if w.status = 'failed' then return; end if;
+  if w.id is null or w.status <> 'approved' then raise exception 'bad_state'; end if;
   perform fn_move(fn_acct('withdrawal_hold', w.user_id), fn_acct('payable', w.user_id), w.amount, 'payout_failed');
   update withdrawals set status = 'failed' where id = p_id;
 end $$;
 
 -- Schedule hourly (see README): select cron.schedule('release-reserves', '0 * * * *', 'select public.fn_release_reserves()');
-create function fn_release_reserves() returns int language plpgsql security definer set search_path = public as $$
+create function fn_release_reserves() returns int language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; n int := 0;
 begin
   for j in select * from jobs where reserve_amount > 0 and not reserve_released and reserve_release_at <= now() for update loop
@@ -133,7 +142,7 @@ end $$;
 create function rpc_register(p_role user_role, p_name text, p_phone text, p_address text, p_lga text,
   p_nin_last4 text default null, p_bill_date date default null, p_trades text[] default '{}',
   p_company text default null, p_cac text default null, p_rep text default null)
-returns void language plpgsql security definer set search_path = public as $$
+returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid := auth.uid();
 begin
   if u is null then raise exception 'not_authenticated'; end if;
@@ -157,7 +166,7 @@ end $$;
 
 -- ---------- job lifecycle ----------
 create function rpc_post_job(p_title text, p_desc text, p_cat text, p_lga text, p_budget bigint, p_deadline date, p_direct uuid default null)
-returns uuid language plpgsql security definer set search_path = public as $$
+returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid := auth.uid(); pr profiles; need bigint; jid uuid; rep boolean := false;
 begin
   select * into pr from profiles where id = u;
@@ -175,14 +184,14 @@ begin
   return jid;
 end $$;
 
-create function rpc_accept_job(p_job uuid) returns bigint language plpgsql security definer set search_path = public as $$
+create function rpc_accept_job(p_job uuid) returns bigint language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid := auth.uid(); a profiles; j jobs; la lgas; lj lgas; fee bigint;
 begin
   select * into a from profiles where id = u;
   if a.id is null or a.role <> 'artisan' or a.suspended then raise exception 'not_allowed'; end if;
   if not a.verified then raise exception 'not_verified'; end if;
   select * into j from jobs where id = p_job for update;
-  if j.status <> 'open' then raise exception 'not_open'; end if;
+  if j.id is null or j.status <> 'open' then raise exception 'not_open'; end if;
   if not (j.category = any (a.trades)) then raise exception 'wrong_trade'; end if;
   if j.direct_to is not null and j.direct_to <> u then raise exception 'private_job'; end if;
   select * into la from lgas where name = a.lga; select * into lj from lgas where name = j.lga;
@@ -191,7 +200,7 @@ begin
   return fee;
 end $$;
 
-create function rpc_pay_inspection_fee(p_job uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_pay_inspection_fee(p_job uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs;
 begin
   select * into j from jobs where id = p_job for update;
@@ -200,16 +209,16 @@ begin
   update jobs set status = 'inspect' where id = j.id;
 end $$;
 
-create function rpc_submit_quote(p_job uuid, p_labour bigint, p_parts bigint, p_list text, p_days int) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_submit_quote(p_job uuid, p_labour bigint, p_parts bigint, p_list text, p_days int) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs;
 begin
   select * into j from jobs where id = p_job for update;
   if j.artisan_id <> auth.uid() or j.status <> 'inspect' then raise exception 'not_allowed'; end if;
-  if p_labour <= 0 or p_parts < 0 or (p_parts > 0 and coalesce(p_list, '') = '') then raise exception 'bad_input'; end if;
+  if p_labour is null or p_labour <= 0 or p_parts is null or p_parts < 0 or (p_parts > 0 and coalesce(p_list, '') = '') then raise exception 'bad_input'; end if;
   update jobs set labour = p_labour, parts = p_parts, parts_list = p_list, days = greatest(coalesce(p_days, 1), 1), price = p_labour + p_parts, status = 'quoted' where id = p_job;
 end $$;
 
-create function rpc_approve_quote(p_job uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_approve_quote(p_job uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; esc uuid; gap bigint;
 begin
   select * into j from jobs where id = p_job for update;
@@ -220,13 +229,13 @@ begin
   update jobs set status = 'progress' where id = j.id;
 end $$;
 
-create function rpc_mark_done(p_job uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_mark_done(p_job uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   update jobs set status = 'review' where id = p_job and artisan_id = auth.uid() and status = 'progress';
   if not found then raise exception 'not_allowed'; end if;
 end $$;
 
-create function rpc_release_payment(p_job uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_release_payment(p_job uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; sp record; esc uuid; fee uuid; due bigint; w uuid;
 begin
   select * into j from jobs where id = p_job for update;
@@ -242,7 +251,7 @@ begin
   update jobs set status = 'completed', completed_at = now() where id = j.id;
 end $$;
 
-create function rpc_decline_quote(p_job uuid, p_reason text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_decline_quote(p_job uuid, p_reason text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; esc uuid; fee uuid; fb bigint; ins bigint;
 begin
   select * into j from jobs where id = p_job for update;
@@ -257,7 +266,7 @@ begin
   if p_reason = 'Found another artisan' then insert into flags(job_id, user_id, kind, detail) values (j.id, j.artisan_id, 'declined_found_another', p_reason); end if;
 end $$;
 
-create function rpc_cancel_job(p_job uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_cancel_job(p_job uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; esc uuid;
 begin
   select * into j from jobs where id = p_job for update;
@@ -267,19 +276,19 @@ begin
   update jobs set status = 'cancelled' where id = j.id;
 end $$;
 
-create function rpc_submit_review(p_job uuid, p_stars int, p_comment text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_submit_review(p_job uuid, p_stars int, p_comment text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; u uuid := auth.uid();
 begin
   select * into j from jobs where id = p_job;
-  if j.status not in ('completed','resolved') or u not in (j.owner_id, j.artisan_id) then raise exception 'not_allowed'; end if;
+  if j.status not in ('completed','resolved') or (u is distinct from j.owner_id and u is distinct from j.artisan_id) then raise exception 'not_allowed'; end if;
   insert into reviews(job_id, reviewer_id, reviewee_id, stars, comment) values (p_job, u, case when u = j.owner_id then j.artisan_id else j.owner_id end, p_stars, p_comment);
 end $$;
 
-create function rpc_send_message(p_job uuid, p_body text) returns jsonb language plpgsql security definer set search_path = public as $$
+create function rpc_send_message(p_job uuid, p_body text) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; u uuid := auth.uid(); masked text;
 begin
   select * into j from jobs where id = p_job;
-  if u not in (j.owner_id, j.artisan_id) or j.status not in ('inspect','quoted','progress','review','disputed') then raise exception 'not_allowed'; end if;
+  if (u is distinct from j.owner_id and u is distinct from j.artisan_id) or j.status not in ('inspect','quoted','progress','review','disputed') then raise exception 'not_allowed'; end if;
   if coalesce(trim(p_body), '') = '' then return jsonb_build_object('ok', false, 'reason', 'empty'); end if;
   if fn_num_blocked(p_body) then
     insert into flags(job_id, user_id, kind, detail) values (p_job, u, 'blocked_phone', null);
@@ -294,45 +303,46 @@ begin
 end $$;
 
 -- ---------- disputes ----------
-create function rpc_open_dispute(p_job uuid, p_reason text, p_text text) returns uuid language plpgsql security definer set search_path = public as $$
+create function rpc_open_dispute(p_job uuid, p_reason text, p_text text) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
 declare j jobs; u uuid := auth.uid(); new_id uuid;
 begin
   select * into j from jobs where id = p_job for update;
-  if u not in (j.owner_id, j.artisan_id) or j.status not in ('inspect','quoted','progress','review') then raise exception 'not_allowed'; end if;
+  if (u is distinct from j.owner_id and u is distinct from j.artisan_id) or j.status not in ('inspect','quoted','progress','review') then raise exception 'not_allowed'; end if;
   if length(coalesce(p_text, '')) < 10 then raise exception 'describe_the_issue'; end if;
   insert into disputes(job_id, opened_by, side, reason, text) values (p_job, u, case when u = j.owner_id then 'customer' else 'artisan' end, p_reason, p_text) returning disputes.id into new_id;
   update jobs set status = 'disputed' where id = p_job;
   return new_id;
 end $$;
 
-create function rpc_dispute_note(p_id uuid, p_body text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_note(p_id uuid, p_body text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if staff_role() is null then raise exception 'not_allowed'; end if;
   insert into dispute_notes(dispute_id, author_id, body) values (p_id, auth.uid(), p_body);
 end $$;
 
-create function rpc_dispute_escalate(p_id uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_escalate(p_id uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if staff_role() is null then raise exception 'not_allowed'; end if;
   update disputes set hot = not hot where id = p_id;
 end $$;
 
-create function rpc_dispute_recommend(p_id uuid, p_outcome text, p_pct int, p_why text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_recommend(p_id uuid, p_outcome text, p_pct int, p_why text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if staff_role() not in ('support','owner') then raise exception 'not_allowed'; end if;
-  if p_outcome not in ('release','refund','split') or length(coalesce(p_why, '')) < 10 then raise exception 'bad_input'; end if;
+  if staff_role() is null or staff_role() not in ('support','owner') then raise exception 'not_allowed'; end if;
+  if p_outcome is null or p_outcome not in ('release','refund','split') or length(coalesce(p_why, '')) < 10
+    or (p_outcome = 'split' and (p_pct is null or p_pct not between 0 and 100)) then raise exception 'bad_input'; end if;
   update disputes set status = 'recommended', rec_outcome = p_outcome, rec_pct = case when p_outcome = 'split' then p_pct end, rec_why = p_why, rec_by = auth.uid() where id = p_id and status = 'open';
   if not found then raise exception 'bad_state'; end if;
   perform fn_audit('dispute_recommended', jsonb_build_object('dispute', p_id, 'outcome', p_outcome));
 end $$;
 
-create function rpc_dispute_rule(p_id uuid, p_outcome text, p_pct int, p_why text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_rule(p_id uuid, p_outcome text, p_pct int, p_why text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare d disputes; basis text;
 begin
-  if staff_role() not in ('reviewer','owner') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('reviewer','owner') then raise exception 'not_allowed'; end if;
   select * into d from disputes where id = p_id for update;
-  if d.status <> 'recommended' and not (d.status = 'open' and staff_role() = 'owner') then raise exception 'bad_state'; end if;
-  if p_outcome not in ('release','refund','split') or length(coalesce(p_why, '')) < 10 or (p_outcome = 'split' and (p_pct is null or p_pct not between 0 and 100)) then raise exception 'bad_input'; end if;
+  if d.id is null or (d.status <> 'recommended' and not (d.status = 'open' and staff_role() = 'owner')) then raise exception 'bad_state'; end if;
+  if p_outcome is null or p_outcome not in ('release','refund','split') or length(coalesce(p_why, '')) < 10 or (p_outcome = 'split' and (p_pct is null or p_pct not between 0 and 100)) then raise exception 'bad_input'; end if;
   basis := case when d.rec_outcome is null then 'ruled directly'
     when d.rec_outcome = p_outcome and coalesce(d.rec_pct, 0) = coalesce(case when p_outcome = 'split' then p_pct end, 0) then 'approved the first reviewer''s recommendation'
     else 'overrode the first reviewer''s recommendation' end;
@@ -340,7 +350,7 @@ begin
   perform fn_audit('dispute_ruled', jsonb_build_object('dispute', p_id, 'outcome', p_outcome, 'basis', basis));
 end $$;
 
-create function rpc_dispute_return(p_id uuid, p_why text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_return(p_id uuid, p_why text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare d disputes; r staff_role := staff_role();
 begin
   if length(coalesce(p_why, '')) < 10 then raise exception 'bad_input'; end if;
@@ -352,12 +362,12 @@ begin
   perform fn_audit('dispute_returned', jsonb_build_object('dispute', p_id));
 end $$;
 
-create function rpc_dispute_pay(p_id uuid) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_dispute_pay(p_id uuid) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare d disputes; j jobs; esc uuid; fee uuid; e bigint; fb bigint; sh bigint; com bigint; ins bigint;
 begin
-  if staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
   select * into d from disputes where id = p_id for update;
-  if d.status <> 'ruled' then raise exception 'bad_state'; end if;
+  if d.id is null or d.status <> 'ruled' then raise exception 'bad_state'; end if;
   select * into j from jobs where id = d.job_id for update;
   esc := fn_acct('escrow', null, j.id); fee := fn_acct('fee_hold', null, j.id); e := fn_bal(esc); fb := fn_bal(fee);
   sh := case d.ruling_outcome when 'release' then e when 'refund' then 0 else round(e * coalesce(d.ruling_pct, 0) / 100.0)::bigint end;
@@ -374,46 +384,48 @@ begin
 end $$;
 
 -- ---------- identity checks and flags (two stages) ----------
-create function rpc_kyc_recommend(p_user uuid, p_kind text, p_approve boolean, p_note text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_kyc_recommend(p_user uuid, p_kind text, p_approve boolean, p_note text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if staff_role() not in ('support','owner') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('support','owner') then raise exception 'not_allowed'; end if;
+  if p_approve is null then raise exception 'bad_input'; end if;
   update kyc_checks set status = case when p_approve then 'rec_approve' else 'rec_reject' end::check_status, rec_by = auth.uid(), rec_note = p_note, updated_at = now()
     where user_id = p_user and kind = p_kind and status = 'pending';
   if not found then raise exception 'bad_state'; end if;
   perform fn_audit('kyc_recommended', jsonb_build_object('user', p_user, 'kind', p_kind, 'approve', p_approve));
 end $$;
 
-create function rpc_kyc_decide(p_user uuid, p_kind text, p_approve boolean, p_note text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_kyc_decide(p_user uuid, p_kind text, p_approve boolean, p_note text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare r staff_role := staff_role();
 begin
-  if r not in ('reviewer','owner') then raise exception 'not_allowed'; end if;
-  if not p_approve and coalesce(p_note, '') = '' then raise exception 'reason_required'; end if;
+  if r is null or r not in ('reviewer','owner') then raise exception 'not_allowed'; end if;
+  if p_approve is null then raise exception 'bad_input'; end if;
+  if p_approve is false and coalesce(p_note, '') = '' then raise exception 'reason_required'; end if;
   update kyc_checks set status = case when p_approve then 'approved' else 'rejected' end::check_status, decided_by = auth.uid(), decision_note = p_note, updated_at = now()
     where user_id = p_user and kind = p_kind and (status in ('rec_approve','rec_reject') or (r = 'owner' and status = 'pending'));
   if not found then raise exception 'bad_state'; end if;
   perform fn_audit('kyc_decided', jsonb_build_object('user', p_user, 'kind', p_kind, 'approve', p_approve));
 end $$;
 
-create function rpc_flag_recommend(p_id uuid, p_action text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_flag_recommend(p_id uuid, p_action text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if staff_role() not in ('support','owner') or p_action not in ('dismissed','warned','suspended') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('support','owner') or p_action is null or p_action not in ('dismissed','warned','suspended') then raise exception 'not_allowed'; end if;
   update flags set status = 'recommended', rec_action = p_action, rec_by = auth.uid() where id = p_id and status = 'open';
   if not found then raise exception 'bad_state'; end if;
 end $$;
 
-create function rpc_flag_decide(p_id uuid, p_action text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_flag_decide(p_id uuid, p_action text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare f flags;
 begin
-  if staff_role() not in ('reviewer','owner') or p_action not in ('dismissed','warned','suspended') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('reviewer','owner') or p_action is null or p_action not in ('dismissed','warned','suspended') then raise exception 'not_allowed'; end if;
   select * into f from flags where id = p_id for update;
-  if f.status <> 'recommended' and not (f.status = 'open' and staff_role() = 'owner') then raise exception 'bad_state'; end if;
+  if f.id is null or (f.status <> 'recommended' and not (f.status = 'open' and staff_role() = 'owner')) then raise exception 'bad_state'; end if;
   update flags set status = p_action, decided_by = auth.uid() where id = p_id;
   if p_action = 'suspended' and f.user_id is not null then update profiles set suspended = true where id = f.user_id; end if;
   perform fn_audit('flag_decided', jsonb_build_object('flag', p_id, 'action', p_action));
 end $$;
 
 -- ---------- withdrawals ----------
-create function rpc_request_withdrawal(p_amount bigint, p_bank uuid) returns uuid language plpgsql security definer set search_path = public as $$
+create function rpc_request_withdrawal(p_amount bigint, p_bank uuid) returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
 declare u uuid := auth.uid(); pr profiles; b bank_accounts; new_id uuid;
 begin
   select * into pr from profiles where id = u; select * into b from bank_accounts where id = p_bank and user_id = u;
@@ -425,12 +437,13 @@ begin
   return new_id;
 end $$;
 
-create function rpc_withdrawal_decide(p_id uuid, p_approve boolean, p_reason text) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_withdrawal_decide(p_id uuid, p_approve boolean, p_reason text) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 declare w withdrawals;
 begin
-  if staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
+  if p_approve is null then raise exception 'bad_input'; end if;
   select * into w from withdrawals where id = p_id for update;
-  if w.status <> 'pending' then raise exception 'bad_state'; end if;
+  if w.id is null or w.status <> 'pending' then raise exception 'bad_state'; end if;
   if p_approve then update withdrawals set status = 'approved', decided_by = auth.uid(), decided_at = now() where id = p_id;
   else
     if coalesce(p_reason, '') = '' then raise exception 'reason_required'; end if;
@@ -441,7 +454,7 @@ begin
 end $$;
 
 -- ---------- reporting and settings ----------
-create function rpc_my_balances() returns jsonb language sql stable security definer set search_path = public as $$
+create function rpc_my_balances() returns jsonb language sql stable security definer set search_path = public, pg_temp as $$
   select jsonb_build_object(
     'wallet',   coalesce(sum(e.amount) filter (where a.kind = 'wallet' and a.owner_id = auth.uid()), 0),
     'escrow',   coalesce(sum(e.amount) filter (where a.kind in ('escrow','fee_hold') and j.owner_id = auth.uid()), 0),
@@ -450,10 +463,10 @@ create function rpc_my_balances() returns jsonb language sql stable security def
     'withdrawal_pending', coalesce(sum(e.amount) filter (where a.kind = 'withdrawal_hold' and a.owner_id = auth.uid()), 0))
   from ledger_entries e join accounts a on a.id = e.account_id left join jobs j on j.id = a.job_id $$;
 
-create function rpc_money_overview() returns jsonb language plpgsql stable security definer set search_path = public as $$
+create function rpc_money_overview() returns jsonb language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare r jsonb;
 begin
-  if staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
+  if staff_role() is null or staff_role() not in ('finance','owner') then raise exception 'not_allowed'; end if;
   select jsonb_build_object(
     'platform_revenue', coalesce(sum(e.amount) filter (where a.kind = 'revenue'), 0),
     'owed_to_artisans', coalesce(sum(e.amount) filter (where a.kind in ('payable','reserve','withdrawal_hold')), 0),
@@ -465,9 +478,13 @@ begin
   return r;
 end $$;
 
-create function rpc_set_setting(p_key text, p_value numeric) returns void language plpgsql security definer set search_path = public as $$
+create function rpc_set_setting(p_key text, p_value numeric) returns void language plpgsql security definer set search_path = public, pg_temp as $$
 begin
-  if staff_role() <> 'owner' then raise exception 'not_allowed'; end if;
+  if staff_role() is distinct from 'owner' then raise exception 'not_allowed'; end if;
+  if p_key in ('fee_min','fee_max') and (
+    (p_key = 'fee_min' and p_value > s('fee_max')) or
+    (p_key = 'fee_max' and p_value < s('fee_min'))
+  ) then raise exception 'invalid_fee_range'; end if;
   update settings set value = p_value where key = p_key;
   if not found then raise exception 'unknown_setting'; end if;
   perform fn_audit('setting_changed', jsonb_build_object('key', p_key, 'value', p_value));

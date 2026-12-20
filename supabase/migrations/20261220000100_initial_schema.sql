@@ -2,6 +2,12 @@
 -- Run in the Supabase SQL editor (as the default postgres role), then run 02_functions.sql.
 -- All money is stored in kobo (1 naira = 100 kobo) as bigint.
 
+-- Keep new objects private unless a later statement grants the exact access needed.
+revoke create on schema public from public, anon, authenticated;
+alter default privileges in schema public revoke all on tables from anon, authenticated;
+alter default privileges in schema public revoke all on sequences from anon, authenticated;
+alter default privileges in schema public revoke execute on functions from public, anon, authenticated;
+
 
 create type user_role      as enum ('customer','business','artisan');
 create type staff_role     as enum ('support','reviewer','finance','owner');
@@ -23,7 +29,16 @@ insert into lgas(state,name,lat,lng) values
 ('Ogun','Obafemi Owode',7.0,3.44),('Ogun','Odeda',7.23,3.52),('Ogun','Odogbolu',6.84,3.76),('Ogun','Ogun Waterside',6.58,4.35),
 ('Ogun','Remo North',6.98,3.68),('Ogun','Sagamu',6.84,3.65),('Ogun','Yewa North',7.24,3.02),('Ogun','Yewa South',6.89,3.02);
 
-create table settings (key text primary key, value numeric not null, note text);
+create table settings (
+  key text primary key,
+  value numeric not null check (value >= 0 and value = trunc(value)),
+  note text,
+  constraint settings_value_range check (
+    (key in ('commission_bps','repeat_commission_bps','service_fee_bps','inspection_share_bps') and value <= 5000)
+    or (key in ('escrow_bps','withdraw_now_bps') and value between 1 and 10000)
+    or (key = 'reserve_days' and value between 1 and 3650)
+    or (key in ('fee_base','fee_per_km','fee_min','fee_max','min_withdrawal') and value > 0 and value <= 1000000000000)
+  ));
 insert into settings(key,value,note) values
 ('commission_bps',1200,'Commission on labour, basis points (12%)'),
 ('repeat_commission_bps',800,'Commission on labour for repeat hires (8%)'),
@@ -125,6 +140,7 @@ create table withdrawals (
   id uuid primary key default gen_random_uuid(), user_id uuid not null references profiles(id), bank_account_id uuid not null references bank_accounts(id),
   amount bigint not null check (amount > 0), status text not null default 'pending' check (status in ('pending','approved','paid','rejected','failed')),
   reason text, decided_by uuid, transfer_ref text, requested_at timestamptz not null default now(), decided_at timestamptz);
+create unique index withdrawals_transfer_ref_unique on withdrawals(transfer_ref) where transfer_ref is not null;
 
 -- Double-entry ledger. A balance is the sum of an account's entries.
 -- 'external' is the outside world (negative = money received from Paystack and still in the system).
@@ -141,22 +157,35 @@ create function trg_append_only() returns trigger language plpgsql as $$ begin r
 create trigger journal_ro before update or delete on journal for each row execute function trg_append_only();
 create trigger entries_ro before update or delete on ledger_entries for each row execute function trg_append_only();
 
+-- A journal is posted as exactly two opposite entries by fn_move. Check at commit,
+-- after both entries have been inserted, so a partial journal cannot persist.
+create function trg_journal_balanced() returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
+declare entry_count bigint; net bigint;
+begin
+  select count(*), coalesce(sum(amount), 0) into entry_count, net from public.ledger_entries where journal_id = new.id;
+  if entry_count <> 2 or net <> 0 then raise exception 'unbalanced_journal id=% count=% net=%', new.id, entry_count, net; end if;
+  return null;
+end $$;
+create constraint trigger journal_balanced after insert on journal deferrable initially deferred
+  for each row execute function trg_journal_balanced();
+
 create table audit_log (id bigint generated always as identity primary key, at timestamptz not null default now(), actor_id uuid, actor_role text, action text not null, detail jsonb);
 
 -- ---------- helpers used by security rules ----------
-create function staff_role() returns staff_role language sql stable security definer set search_path = public as
-$$ select role from staff where user_id = auth.uid() and active $$;
-create function reviews_revealed(p_job uuid) returns boolean language sql stable security definer set search_path = public as
+create function staff_role() returns staff_role language sql stable security definer set search_path = public, pg_temp as
+$$ select role from staff where user_id = auth.uid() and active
+  and auth.jwt()->>'aal' = 'aal2' $$;
+create function reviews_revealed(p_job uuid) returns boolean language sql stable security definer set search_path = public, pg_temp as
 $$ select (select count(*) from reviews where job_id = p_job) = 2 $$;
-create function job_under_review(p_job uuid) returns boolean language sql stable security definer set search_path = public as
+create function job_under_review(p_job uuid) returns boolean language sql stable security definer set search_path = public, pg_temp as
 $$ select exists(select 1 from disputes where job_id = p_job) or exists(select 1 from flags where job_id = p_job) $$;
 
-create function is_counterparty(p uuid) returns boolean language sql stable security definer set search_path = public as
+create function is_counterparty(p uuid) returns boolean language sql stable security definer set search_path = public, pg_temp as
 $$ select exists (select 1 from jobs j where (j.owner_id = auth.uid() and j.artisan_id = p) or (j.artisan_id = auth.uid() and j.owner_id = p)) $$;
-create function can_see_open_job(cat text, direct uuid) returns boolean language sql stable security definer set search_path = public as
+create function can_see_open_job(cat text, direct uuid) returns boolean language sql stable security definer set search_path = public, pg_temp as
 $$ select exists (select 1 from profiles a where a.id = auth.uid() and a.role = 'artisan' and not a.suspended and cat = any (a.trades)) and (direct is null or direct = auth.uid()) $$;
 
-create function trg_kyc_verified() returns trigger language plpgsql security definer set search_path = public as $$
+create function trg_kyc_verified() returns trigger language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   update profiles set verified = (select bool_and(status = 'approved') from kyc_checks where user_id = new.user_id) where id = new.user_id;
   return new;
@@ -172,7 +201,14 @@ alter table dispute_notes enable row level security; alter table bank_accounts e
 alter table withdrawals enable row level security; alter table accounts enable row level security; alter table journal enable row level security;
 alter table ledger_entries enable row level security; alter table audit_log enable row level security;
 
-revoke all on all tables in schema public from anon;
+revoke all on all tables in schema public from anon, authenticated;
+revoke all on all sequences in schema public from anon, authenticated;
+revoke execute on all functions in schema public from public, anon, authenticated;
+grant execute on function staff_role(), reviews_revealed(uuid), job_under_review(uuid),
+  is_counterparty(uuid), can_see_open_job(text, uuid) to authenticated;
+grant select on lgas, settings, profiles, identity_private, kyc_checks, staff, jobs,
+  reviews, messages, bank_accounts, topups, withdrawals, accounts, journal,
+  ledger_entries, audit_log to authenticated;
 
 create policy lgas_read     on lgas     for select to authenticated using (true);
 create policy settings_read on settings for select to authenticated using (true);
@@ -253,10 +289,19 @@ grant select on public_artisans, v_my_disputes, v_staff_disputes, v_staff_kyc, v
 -- ---------- private document storage (NIN photo, utility bill) ----------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('kyc','kyc', false, 2097152, array['image/jpeg','image/png']) on conflict (id) do nothing;
-create policy kyc_owner on storage.objects for all to authenticated
-  using (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text)
-  with check (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy kyc_owner_read on storage.objects for select to authenticated
+  using (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text);
+create policy kyc_owner_upload on storage.objects for insert to authenticated
+  with check (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text
+    and name in (auth.uid()::text || '/photo.jpg', auth.uid()::text || '/photo.png',
+      auth.uid()::text || '/bill.jpg', auth.uid()::text || '/bill.png'));
+create policy kyc_owner_replace on storage.objects for update to authenticated
+  using (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text
+    and not exists (select 1 from kyc_checks k where k.user_id = auth.uid()
+      and k.kind = case when name like '%/photo.%' then 'photo' else 'bill' end
+      and k.status <> 'pending'))
+  with check (bucket_id = 'kyc' and (storage.foldername(name))[1] = auth.uid()::text
+    and name in (auth.uid()::text || '/photo.jpg', auth.uid()::text || '/photo.png',
+      auth.uid()::text || '/bill.jpg', auth.uid()::text || '/bill.png'));
 create policy kyc_staff_read on storage.objects for select to authenticated
   using (bucket_id = 'kyc' and staff_role() in ('support','reviewer','owner'));
-create policy kyc_artisan_photo on storage.objects for select to authenticated
-  using (bucket_id = 'kyc' and name like '%/photo.jpg' and exists (select 1 from profiles p where p.id::text = (storage.foldername(name))[1] and p.role = 'artisan'));
